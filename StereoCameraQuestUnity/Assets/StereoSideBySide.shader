@@ -1,4 +1,4 @@
-Shader "Custom/StereoSideBySideFullView"
+Shader "Custom/StereoSideBySideOptimized"
 {
     Properties
     {
@@ -8,23 +8,33 @@ Shader "Custom/StereoSideBySideFullView"
 
     SubShader
     {
-        Tags { "RenderPipeline"="UniversalPipeline" "Queue"="Background" }
+        Tags
+        {
+            "RenderPipeline" = "UniversalPipeline"
+            "Queue" = "Background"
+            "RenderType" = "Opaque"
+        }
+
+        LOD 100
         Cull Off
         ZWrite Off
         ZTest Always
+        Blend Off
 
         Pass
         {
             HLSLPROGRAM
+            #pragma target 3.5
             #pragma vertex Vert
             #pragma fragment Frag
+            // Required for Unity XR single-pass-instanced stereo macros.
             #pragma multi_compile_instancing
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 
             TEXTURE2D(_MainTex);
             SAMPLER(sampler_MainTex);
-            float _FlipY;
+            half _FlipY;
 
             struct Attributes
             {
@@ -45,20 +55,24 @@ Shader "Custom/StereoSideBySideFullView"
                 Varyings output = (Varyings)0;
                 UNITY_SETUP_INSTANCE_ID(input);
                 UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+
                 output.positionHCS = TransformObjectToHClip(input.positionOS.xyz);
                 output.uv = input.uv;
+
+                // Do this once per vertex instead of once per displayed pixel.
+                if (_FlipY > 0.5h)
+                    output.uv.y = 1.0 - output.uv.y;
+
                 return output;
             }
 
             half4 Frag(Varyings input) : SV_Target
             {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
-                float2 uv = input.uv;
-                if (_FlipY > 0.5)
-                    uv.y = 1.0 - uv.y;
 
-                // Eye 0 samples the left half; eye 1 samples the right half.
-                uv.x = (uv.x + unity_StereoEyeIndex) * 0.5;
+                // Eye 0 samples [0, 0.5); eye 1 samples [0.5, 1.0).
+                half2 uv = (half2(input.uv.x, input.uv.y) +
+                    half2((half)unity_StereoEyeIndex, 0.0h)) * 0.5h;
                 return SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, uv);
             }
             ENDHLSL
