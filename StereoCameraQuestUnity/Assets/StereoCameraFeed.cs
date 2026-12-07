@@ -1,223 +1,312 @@
 using System;
-using System.Collections.Generic;
+using System.IO;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 using UnityEngine;
 
 /// <summary>
-/// Receives length-prefixed JPEG stereo frames from the Python sender.
-/// Attach this component to the Quad or MeshRenderer using the stereo shader.
-///
-/// This version keeps one newest-frame slot instead of an ever-growing queue.
-/// It therefore drops stale frames immediately, which is the correct behavior
-/// for teleoperation and avoids a large managed-memory backlog.
+/// Receives the controlled server's timestamped JPEG stream and exposes
+/// live resolution, FPS, latency, and native/SR switching to the UI.
 /// </summary>
-public sealed class StereoTcpTexture : MonoBehaviour
+public sealed class StereoTcpTextureTelemetry : MonoBehaviour
 {
     [SerializeField] private Renderer targetRenderer;
-    [SerializeField] private int port = 5050;
-    [SerializeField] private int maxJpegBytes = 8 * 1024 * 1024;
-    [SerializeField] private int reconnectDelayMs = 100;
+    [SerializeField, Min(1)] private int port = 5050;
+    [SerializeField, Min(1024)] private int maxJpegBytes = 32 * 1024 * 1024;
+    [SerializeField] private bool startWithSuperResolution = false;
+    [SerializeField] private bool flipY = false;
 
-    private static readonly int MainTexId = Shader.PropertyToID("_MainTex");
-    private const int MaxCachedExactBuffers = 4;
+    // Keep exactly one pending frame. Processing a backlog creates latency.
+    private readonly object frameLock = new object();
+    private ReceivedFrame pendingFrame;
+    private bool hasPendingFrame;
 
-    private readonly object bufferPoolLock = new object();
-    private readonly Dictionary<int, byte[]> exactBufferCache = new Dictionary<int, byte[]>();
-
-    private int running;
+    private readonly object sendLock = new object();
+    private volatile bool running;
+    private volatile bool requestedSr;
+    private volatile TcpClient client;
+    private volatile NetworkStream stream;
     private Thread receiveThread;
-    private TcpClient client;
-    private byte[] latestJpeg;
+
     private Texture2D texture;
-    private MaterialPropertyBlock propertyBlock;
+    private Material targetMaterial;
+    private float lastFrameTime = -1f;
+    private float smoothedFps;
+
+    private static readonly byte[] SrCommand = Encoding.ASCII.GetBytes("MODE SR\n");
+    private static readonly byte[] NativeCommand = Encoding.ASCII.GetBytes("MODE NATIVE\n");
+
+    public int CombinedWidth => texture == null ? 0 : texture.width;
+    public int CombinedHeight => texture == null ? 0 : texture.height;
+    public int EyeWidth => CombinedWidth / 2;
+    public int EyeHeight => CombinedHeight;
+    public float Fps => smoothedFps;
+    public float LatencyMs { get; private set; }
+    public bool SuperResolutionEnabled => requestedSr;
+    public bool IsConnected => stream != null;
+    public int NativeCombinedWidth { get; private set; }
+    public int NativeCombinedHeight { get; private set; }
+
+    public float CurrentResolutionScale
+    {
+        get
+        {
+            if (NativeCombinedWidth <= 0 || NativeCombinedHeight <= 0)
+                return 0f;
+            return Mathf.Min(
+                (float)CombinedWidth / NativeCombinedWidth,
+                (float)CombinedHeight / NativeCombinedHeight);
+        }
+    }
+
+    private readonly struct ReceivedFrame
+    {
+        public readonly byte[] Jpeg;
+        public readonly long CaptureTimeMs;
+
+        public ReceivedFrame(byte[] jpeg, long captureTimeMs)
+        {
+            Jpeg = jpeg;
+            CaptureTimeMs = captureTimeMs;
+        }
+    }
 
     private void Start()
     {
+        Application.runInBackground = true;
+        Application.targetFrameRate = 72;
+
         if (targetRenderer == null)
             targetRenderer = GetComponent<Renderer>();
         if (targetRenderer == null)
-            throw new InvalidOperationException("StereoTcpTexture needs a Renderer.");
-        if (maxJpegBytes < 1024)
-            throw new ArgumentOutOfRangeException(nameof(maxJpegBytes));
+        {
+            Debug.LogError("StereoTcpTextureTelemetry requires a target Renderer.", this);
+            enabled = false;
+            return;
+        }
 
-        texture = new Texture2D(2, 2, TextureFormat.RGB24, false);
-        texture.wrapMode = TextureWrapMode.Clamp;
-        texture.filterMode = FilterMode.Bilinear;
-        texture.anisoLevel = 0;
-        texture.hideFlags = HideFlags.DontSave;
+        port = Mathf.Clamp(port, 1, 65535);
+        maxJpegBytes = Mathf.Max(1024, maxJpegBytes);
+        requestedSr = startWithSuperResolution;
 
-        // A property block avoids cloning the material just to assign one
-        // texture and works with the custom shader's _MainTex property.
-        propertyBlock = new MaterialPropertyBlock();
-        propertyBlock.SetTexture(MainTexId, texture);
-        targetRenderer.SetPropertyBlock(propertyBlock);
+        texture = new Texture2D(2, 2, TextureFormat.RGB24, false)
+        {
+            wrapMode = TextureWrapMode.Clamp,
+            filterMode = FilterMode.Bilinear,
+            anisoLevel = 0
+        };
 
-        Volatile.Write(ref running, 1);
+        // Access material once. Repeated Renderer.material access can create
+        // unnecessary material instances and allocations.
+        targetMaterial = targetRenderer.material;
+        targetMaterial.mainTexture = texture;
+        ApplyMaterialSettings();
+
+        running = true;
         receiveThread = new Thread(ReceiveLoop)
         {
             IsBackground = true,
-            Name = "Stereo JPEG receiver"
+            Name = "stereo-jpeg-receiver"
         };
         receiveThread.Start();
     }
 
     private void Update()
     {
-        // Atomically take the newest frame. Any frame that arrived earlier is
-        // discarded before decoding, so Unity never spends time displaying
-        // stale teleoperation data.
-        byte[] jpeg = Interlocked.Exchange(ref latestJpeg, null);
-        if (jpeg == null)
+        ReceivedFrame newest;
+        lock (frameLock)
+        {
+            if (!hasPendingFrame)
+                return;
+
+            newest = pendingFrame;
+            pendingFrame = default;
+            hasPendingFrame = false;
+        }
+
+        if (!texture.LoadImage(newest.Jpeg, markNonReadable: true))
             return;
 
+        // A mode command and one already-encoded frame can cross in flight.
+        // Keep the smallest native dimensions observed so a transient SR
+        // frame cannot become the native comparison baseline.
+        if (!requestedSr &&
+            (NativeCombinedWidth <= 0 ||
+             texture.width <= NativeCombinedWidth ||
+             texture.height <= NativeCombinedHeight))
+        {
+            NativeCombinedWidth = texture.width;
+            NativeCombinedHeight = texture.height;
+        }
+
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        LatencyMs = Mathf.Max(0f, nowMs - newest.CaptureTimeMs);
+
+        float now = Time.unscaledTime;
+        if (lastFrameTime >= 0f)
+        {
+            float elapsed = Mathf.Max(0.0001f, now - lastFrameTime);
+            float instantFps = 1f / elapsed;
+            float smoothing = 1f - Mathf.Exp(-8f * elapsed);
+            smoothedFps = smoothedFps <= 0f
+                ? instantFps
+                : Mathf.Lerp(smoothedFps, instantFps, smoothing);
+        }
+        lastFrameTime = now;
+    }
+
+    public void SetSuperResolution(bool enabled)
+    {
+        bool changed = requestedSr != enabled;
+        requestedSr = enabled;
+        if (changed)
+            SendModeCommand(enabled);
+    }
+
+    public void ToggleSuperResolution()
+    {
+        SetSuperResolution(!requestedSr);
+    }
+
+    private void ApplyMaterialSettings()
+    {
+        if (targetMaterial == null)
+            return;
+
+        if (targetMaterial.HasProperty("_FlipY"))
+            targetMaterial.SetFloat("_FlipY", flipY ? 1f : 0f);
+        if (targetMaterial.HasProperty("_NativeFlipY"))
+            targetMaterial.SetFloat("_NativeFlipY", 0f);
+        if (targetMaterial.HasProperty("_NativeBgr"))
+            targetMaterial.SetFloat("_NativeBgr", 0f);
+    }
+
+    private void SendModeCommand(bool enabled)
+    {
+        byte[] command = enabled ? SrCommand : NativeCommand;
         try
         {
-            if (!texture.LoadImage(jpeg, markNonReadable: true))
-                Debug.LogWarning("StereoTcpTexture received an invalid JPEG.");
+            lock (sendLock)
+            {
+                NetworkStream activeStream = stream;
+                if (activeStream == null || !activeStream.CanWrite)
+                    return;
+                activeStream.Write(command, 0, command.Length);
+                // NetworkStream.Flush is a no-op; avoiding it removes an
+                // unnecessary call while TCP_NODELAY keeps mode changes prompt.
+            }
         }
-        finally
+        catch (Exception) when (running)
         {
-            ReturnExactBuffer(jpeg);
+            // ReceiveLoop will reconnect and resend the current requested mode.
         }
     }
 
     private void ReceiveLoop()
     {
-        byte[] header = new byte[4];
-
-        while (Volatile.Read(ref running) != 0)
+        while (running)
         {
-            TcpClient connected = null;
+            TcpClient connectedClient = null;
+            NetworkStream connectedStream = null;
             try
             {
-                connected = new TcpClient();
-                connected.NoDelay = true;
-                connected.Connect("127.0.0.1", port);
-                Interlocked.Exchange(ref client, connected);
+                connectedClient = new TcpClient();
+                connectedClient.ReceiveBufferSize = 4 * 1024 * 1024;
+                connectedClient.Connect("127.0.0.1", port);
+                connectedClient.NoDelay = true;
 
-                using (NetworkStream stream = connected.GetStream())
+                connectedStream = connectedClient.GetStream();
+                client = connectedClient;
+                stream = connectedStream;
+                SendModeCommand(requestedSr);
+
+                // Reuse the protocol header buffer for every frame.
+                byte[] header = new byte[12];
+                while (running)
                 {
-                    while (Volatile.Read(ref running) != 0)
+                    ReadExactly(connectedStream, header, 0, header.Length);
+                    uint jpegLength = ReadUInt32LittleEndian(header, 0);
+                    long captureTimeMs = ReadInt64LittleEndian(header, 4);
+
+                    if (jpegLength == 0 || jpegLength > (uint)maxJpegBytes)
+                        throw new InvalidDataException("Invalid JPEG length received.");
+
+                    int byteCount = checked((int)jpegLength);
+                    byte[] jpeg = new byte[byteCount];
+                    ReadExactly(connectedStream, jpeg, 0, byteCount);
+
+                    lock (frameLock)
                     {
-                        ReadExactly(stream, header, 0, header.Length);
-                        uint unsignedLength =
-                            (uint)(header[0]
-                            | (header[1] << 8)
-                            | (header[2] << 16)
-                            | (header[3] << 24));
-
-                        if (unsignedLength == 0 || unsignedLength > (uint)maxJpegBytes)
-                            throw new InvalidOperationException("Invalid JPEG frame length.");
-
-                        int length = (int)unsignedLength;
-                        byte[] jpeg = RentExactBuffer(length);
-                        try
-                        {
-                            ReadExactly(stream, jpeg, 0, length);
-                            byte[] replaced = Interlocked.Exchange(ref latestJpeg, jpeg);
-                            ReturnExactBuffer(replaced);
-                            jpeg = null; // ownership moved to latestJpeg
-                        }
-                        finally
-                        {
-                            ReturnExactBuffer(jpeg);
-                        }
+                        // Replacing the pending frame intentionally drops an
+                        // old compressed frame instead of adding latency.
+                        pendingFrame = new ReceivedFrame(jpeg, captureTimeMs);
+                        hasPendingFrame = true;
                     }
                 }
             }
             catch (Exception)
             {
-                if (Volatile.Read(ref running) == 0)
-                    break;
-
-                Thread.Sleep(Math.Max(10, Math.Min(reconnectDelayMs, 5000)));
+                // The server may still be starting or may have restarted.
             }
             finally
             {
-                Interlocked.CompareExchange(ref client, null, connected);
-                if (connected != null)
-                    connected.Close();
+                lock (sendLock)
+                {
+                    if (ReferenceEquals(stream, connectedStream))
+                        stream = null;
+                }
+
+                if (ReferenceEquals(client, connectedClient))
+                    client = null;
+
+                connectedStream?.Close();
+                connectedClient?.Close();
+
+                if (running)
+                    Thread.Sleep(250);
             }
         }
     }
 
-    private byte[] RentExactBuffer(int length)
+    private static void ReadExactly(NetworkStream input, byte[] buffer, int offset, int count)
     {
-        lock (bufferPoolLock)
+        while (count > 0)
         {
-            if (exactBufferCache.TryGetValue(length, out byte[] cached))
-            {
-                exactBufferCache.Remove(length);
-                return cached;
-            }
-        }
-
-        return new byte[length];
-    }
-
-    private void ReturnExactBuffer(byte[] buffer)
-    {
-        if (buffer == null)
-            return;
-
-        lock (bufferPoolLock)
-        {
-            // LoadImage requires an array whose Length is exactly the JPEG
-            // length, so this is a small exact-size cache rather than an
-            // ArrayPool<byte> buffer with unused trailing bytes.
-            if (exactBufferCache.Count < MaxCachedExactBuffers
-                && !exactBufferCache.ContainsKey(buffer.Length))
-            {
-                exactBufferCache.Add(buffer.Length, buffer);
-            }
-        }
-    }
-
-    private static void ReadExactly(
-        NetworkStream stream,
-        byte[] buffer,
-        int offset,
-        int count)
-    {
-        int end = offset + count;
-        while (offset < end)
-        {
-            int read = stream.Read(buffer, offset, end - offset);
-            if (read == 0)
-                throw new SocketException();
+            int read = input.Read(buffer, offset, count);
+            if (read <= 0)
+                throw new EndOfStreamException("The stereo stream ended.");
             offset += read;
+            count -= read;
         }
     }
 
-    private void StopReceiver()
+    private static uint ReadUInt32LittleEndian(byte[] buffer, int offset)
     {
-        if (Interlocked.Exchange(ref running, 0) == 0)
-            return;
-
-        TcpClient connected = Interlocked.Exchange(ref client, null);
-        if (connected != null)
-            connected.Close();
-
-        if (receiveThread != null
-            && receiveThread.IsAlive
-            && Thread.CurrentThread != receiveThread)
-        {
-            receiveThread.Join(1000);
-        }
-
-        byte[] pending = Interlocked.Exchange(ref latestJpeg, null);
-        ReturnExactBuffer(pending);
+        return (uint)(
+            buffer[offset]
+            | (buffer[offset + 1] << 8)
+            | (buffer[offset + 2] << 16)
+            | (buffer[offset + 3] << 24));
     }
 
-    private void OnApplicationQuit()
+    private static long ReadInt64LittleEndian(byte[] buffer, int offset)
     {
-        StopReceiver();
+        ulong value = 0;
+        for (int i = 0; i < 8; i++)
+            value |= (ulong)buffer[offset + i] << (8 * i);
+        return unchecked((long)value);
     }
 
     private void OnDestroy()
     {
-        StopReceiver();
+        running = false;
+        stream?.Close();
+        client?.Close();
+
+        if (receiveThread != null && receiveThread.IsAlive)
+            receiveThread.Join(1000);
+
         if (texture != null)
             Destroy(texture);
     }

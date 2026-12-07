@@ -2,8 +2,14 @@ Shader "Custom/StereoSideBySideOptimized"
 {
     Properties
     {
-        _MainTex ("Stereo JPEG", 2D) = "white" {}
+        _MainTex ("Stereo JPEG Frame", 2D) = "white" {}
         _FlipY ("Flip Vertically", Float) = 0
+        // Kept for material compatibility.  The current server sends JPEG,
+        // which Unity decodes to RGB; leave this at 0.
+        _NativeBgr ("Legacy BGR Swap", Float) = 0
+        // Kept for existing materials.  The C# receiver sets it to 0 because
+        // native and SR frames now share the same JPEG orientation.
+        _NativeFlipY ("Legacy Native Flip", Float) = 0
     }
 
     SubShader
@@ -27,14 +33,16 @@ Shader "Custom/StereoSideBySideOptimized"
             #pragma target 3.5
             #pragma vertex Vert
             #pragma fragment Frag
-            // Required for Unity XR single-pass-instanced stereo macros.
             #pragma multi_compile_instancing
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 
             TEXTURE2D(_MainTex);
             SAMPLER(sampler_MainTex);
-            half _FlipY;
+
+            float _FlipY;
+            float _NativeBgr;
+            float _NativeFlipY;
 
             struct Attributes
             {
@@ -59,8 +67,10 @@ Shader "Custom/StereoSideBySideOptimized"
                 output.positionHCS = TransformObjectToHClip(input.positionOS.xyz);
                 output.uv = input.uv;
 
-                // Do this once per vertex instead of once per displayed pixel.
-                if (_FlipY > 0.5h)
+                // One orientation is used for both modes.  _NativeFlipY is
+                // retained only so older materials can still force a flip.
+                float flipY = (_NativeFlipY > 0.5) ? 1.0 : _FlipY;
+                if (flipY > 0.5)
                     output.uv.y = 1.0 - output.uv.y;
 
                 return output;
@@ -71,9 +81,13 @@ Shader "Custom/StereoSideBySideOptimized"
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
 
                 // Eye 0 samples [0, 0.5); eye 1 samples [0.5, 1.0).
-                half2 uv = (half2(input.uv.x, input.uv.y) +
-                    half2((half)unity_StereoEyeIndex, 0.0h)) * 0.5h;
-                return SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, uv);
+                float2 uv = input.uv;
+                uv.x = uv.x * 0.5 + (float)unity_StereoEyeIndex * 0.5;
+
+                half4 color = SAMPLE_TEXTURE2D(_MainTex, sampler_MainTex, uv);
+                if (_NativeBgr > 0.5)
+                    color.rgb = color.bgr;
+                return color;
             }
             ENDHLSL
         }
