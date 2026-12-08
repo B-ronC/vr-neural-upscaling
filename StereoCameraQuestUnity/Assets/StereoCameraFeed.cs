@@ -12,6 +12,7 @@ using UnityEngine;
 public sealed class StereoTcpTextureTelemetry : MonoBehaviour
 {
     [SerializeField] private Renderer targetRenderer;
+    [SerializeField] private string serverHost = "127.0.0.1";
     [SerializeField, Min(1)] private int port = 5050;
     [SerializeField, Min(1024)] private int maxJpegBytes = 32 * 1024 * 1024;
     [SerializeField] private bool startWithSuperResolution = false;
@@ -45,8 +46,17 @@ public sealed class StereoTcpTextureTelemetry : MonoBehaviour
     public float LatencyMs { get; private set; }
     public bool SuperResolutionEnabled => requestedSr;
     public bool IsConnected => stream != null;
+    public long ReceivedFrameCount => Interlocked.Read(ref receivedFrameCount);
+    public long DisplayedFrameCount => Interlocked.Read(ref displayedFrameCount);
+    public long ReplacedPendingFrameCount => Interlocked.Read(ref replacedPendingFrameCount);
+    public long DecodeFailureCount => Interlocked.Read(ref decodeFailureCount);
     public int NativeCombinedWidth { get; private set; }
     public int NativeCombinedHeight { get; private set; }
+
+    private long receivedFrameCount;
+    private long displayedFrameCount;
+    private long replacedPendingFrameCount;
+    private long decodeFailureCount;
 
     public float CurrentResolutionScale
     {
@@ -87,6 +97,9 @@ public sealed class StereoTcpTextureTelemetry : MonoBehaviour
         }
 
         port = Mathf.Clamp(port, 1, 65535);
+        if (string.IsNullOrWhiteSpace(serverHost))
+            serverHost = "127.0.0.1";
+        serverHost = serverHost.Trim();
         maxJpegBytes = Mathf.Max(1024, maxJpegBytes);
         requestedSr = startWithSuperResolution;
 
@@ -126,7 +139,12 @@ public sealed class StereoTcpTextureTelemetry : MonoBehaviour
         }
 
         if (!texture.LoadImage(newest.Jpeg, markNonReadable: true))
+        {
+            Interlocked.Increment(ref decodeFailureCount);
             return;
+        }
+
+        Interlocked.Increment(ref displayedFrameCount);
 
         // A mode command and one already-encoded frame can cross in flight.
         // Keep the smallest native dimensions observed so a transient SR
@@ -213,7 +231,7 @@ public sealed class StereoTcpTextureTelemetry : MonoBehaviour
             {
                 connectedClient = new TcpClient();
                 connectedClient.ReceiveBufferSize = 4 * 1024 * 1024;
-                connectedClient.Connect("127.0.0.1", port);
+                connectedClient.Connect(serverHost, port);
                 connectedClient.NoDelay = true;
 
                 connectedStream = connectedClient.GetStream();
@@ -240,8 +258,11 @@ public sealed class StereoTcpTextureTelemetry : MonoBehaviour
                     {
                         // Replacing the pending frame intentionally drops an
                         // old compressed frame instead of adding latency.
+                        if (hasPendingFrame)
+                            Interlocked.Increment(ref replacedPendingFrameCount);
                         pendingFrame = new ReceivedFrame(jpeg, captureTimeMs);
                         hasPendingFrame = true;
+                        Interlocked.Increment(ref receivedFrameCount);
                     }
                 }
             }

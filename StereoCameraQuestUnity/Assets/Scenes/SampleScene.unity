@@ -1456,6 +1456,7 @@ GameObject:
   - component: {fileID: 2136082666}
   - component: {fileID: 2136082665}
   - component: {fileID: 2136082664}
+  - component: {fileID: 2136082669}
   m_Layer: 0
   m_Name: StereoCameraDisplay
   m_TagString: Untagged
@@ -1476,9 +1477,11 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::StereoCameraFeed
   targetRenderer: {fileID: 0}
+  serverHost: 127.0.0.1
   port: 5050
   maxJpegBytes: 8388608
   startWithSuperResolution: 1
+  flipY: 0
 --- !u!64 &2136082665
 MeshCollider:
   m_ObjectHideFlags: 0
@@ -1573,6 +1576,27 @@ Transform:
   m_Children: []
   m_Father: {fileID: 559545705}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &2136082669
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 2136082663}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6138c81f09e6cf141889a939c36bf3f9, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::StereoFeedEvaluator
+  feed: {fileID: 2136082664}
+  runOnStart: 1
+  nativeDurationSeconds: 30
+  srDurationSeconds: 30
+  sampleIntervalSeconds: 0.25
+  modeSettleSeconds: 5
+  connectionTimeoutSeconds: 15
+  nativeFirst: 1
+  outputFileName: vr_sr_evaluation.csv
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0
