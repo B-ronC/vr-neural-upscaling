@@ -88,10 +88,12 @@ public sealed class StereoFeedTelemetryUI : MonoBehaviour
 
         GameObject canvasObject = new GameObject("StereoFeedTelemetryCanvas");
         canvasObject.transform.SetParent(xrCamera.transform, false);
-        canvasObject.transform.localPosition = new Vector3(0f, 0f, 0.9f);
+        // Keep the panel well inside both stereo eye frustums.  A large,
+        // close world-space canvas is projected slightly differently by the
+        // two eyes, which causes its left/right edges to be clipped.
+        canvasObject.transform.localPosition = new Vector3(0f, 0.02f, 1.25f);
         canvasObject.transform.localRotation = Quaternion.identity;
-        // Match the 2:1.125 video Quad: 1000 x 562.5 at 0.002 world scale.
-        canvasObject.transform.localScale = Vector3.one * 0.002f;
+        canvasObject.transform.localScale = Vector3.one * 0.0015f;
 
         Canvas canvas = canvasObject.AddComponent<Canvas>();
         canvas.renderMode = RenderMode.WorldSpace;
@@ -101,12 +103,14 @@ public sealed class StereoFeedTelemetryUI : MonoBehaviour
         scaler.dynamicPixelsPerUnit = 8f;
 
         RectTransform canvasRect = canvas.GetComponent<RectTransform>();
-        canvasRect.sizeDelta = new Vector2(1000f, 562.5f);
+        // Leave a safe margin around the panel so no eye crops the text or
+        // buttons at the stereo center or outer screen edges.
+        canvasRect.sizeDelta = new Vector2(900f, 506.25f);
 
         GameObject textObject = CreateUIObject("TelemetryText", canvasObject.transform);
         statusText = textObject.AddComponent<Text>();
         statusText.font = GetBuiltinFont();
-        statusText.fontSize = 22;
+        statusText.fontSize = 20;
         statusText.lineSpacing = 1.0f;
         statusText.color = new Color(0.15f, 1f, 0.3f, 1f);
         statusText.alignment = TextAnchor.UpperLeft;
@@ -115,7 +119,7 @@ public sealed class StereoFeedTelemetryUI : MonoBehaviour
         textRect.anchorMax = new Vector2(0f, 1f);
         textRect.pivot = new Vector2(0f, 1f);
         textRect.anchoredPosition = new Vector2(18f, -16f);
-        textRect.sizeDelta = new Vector2(300f, 90f);
+        textRect.sizeDelta = new Vector2(360f, 90f);
         Outline textOutline = textObject.AddComponent<Outline>();
         textOutline.effectColor = new Color(0f, 0f, 0f, 0.95f);
         textOutline.effectDistance = new Vector2(1f, 1f);
@@ -125,8 +129,8 @@ public sealed class StereoFeedTelemetryUI : MonoBehaviour
         srButtonControl.onClick.AddListener(EnableSuperResolution);
         SetButtonRect(
             srButton.GetComponent<RectTransform>(),
-            new Vector2(-126f, -24f),
-            new Vector2(78f, 32f));
+            new Vector2(-112f, -24f),
+            new Vector2(72f, 32f));
 
         GameObject nativeButton = CreateButton(
             "NativeButton", canvasObject.transform, "NATIVE", false);
@@ -134,8 +138,8 @@ public sealed class StereoFeedTelemetryUI : MonoBehaviour
         nativeButtonControl.onClick.AddListener(EnableNative);
         SetButtonRect(
             nativeButton.GetComponent<RectTransform>(),
-            new Vector2(-18f, -24f),
-            new Vector2(100f, 32f));
+            new Vector2(-12f, -24f),
+            new Vector2(92f, 32f));
     }
 
     private void EnableSuperResolution()
